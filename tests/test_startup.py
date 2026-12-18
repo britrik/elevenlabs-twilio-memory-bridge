@@ -1,8 +1,4 @@
-"""Unit tests for webhook secret startup warning logging.
-
-Validates Requirements 3.1 and 3.2: the Bridge logs a WARNING when
-WEBHOOK_SECRET is not configured and an INFO when it is configured.
-"""
+"""Unit tests for startup configuration validation and logging."""
 
 from __future__ import annotations
 
@@ -28,33 +24,28 @@ async def _run_lifespan_startup():
     """Enter the lifespan context manager (startup phase only)."""
     ctx = app_module.lifespan(app_module.app)
     await ctx.__aenter__()
-    # Run shutdown as well to be clean
     await ctx.__aexit__(None, None, None)
 
 
-def test_warning_when_webhook_secret_not_set(tmp_data_dir, monkeypatch, caplog):  # noqa: ARG001
-    """Requirement 3.1: WARNING logged when WEBHOOK_SECRET is not configured."""
+def test_startup_fails_when_webhook_secret_not_set(tmp_data_dir, monkeypatch):  # noqa: ARG001
+    """The app refuses to start without WEBHOOK_SECRET."""
+    monkeypatch.setattr(app_module, "PHONE_HASH_SALT", "salt")
     monkeypatch.setattr(app_module, "WEBHOOK_SECRET", "")
 
-    with caplog.at_level(logging.DEBUG, logger="app"):
-        asyncio.get_event_loop().run_until_complete(_run_lifespan_startup())
-
-    assert any(
-        "WEBHOOK_SECRET is not configured" in rec.message
-        and rec.levelno == logging.WARNING
-        for rec in caplog.records
-    ), "Expected a WARNING about WEBHOOK_SECRET not being configured"
+    with pytest.raises(RuntimeError, match="WEBHOOK_SECRET is not configured"):
+        asyncio.run(_run_lifespan_startup())
 
 
 def test_info_when_webhook_secret_is_set(tmp_data_dir, monkeypatch, caplog):  # noqa: ARG001
-    """Requirement 3.2: INFO logged when WEBHOOK_SECRET is configured."""
+    """Successful startup logs that webhook signature verification is enabled."""
+    monkeypatch.setattr(app_module, "PHONE_HASH_SALT", "salt")
     monkeypatch.setattr(app_module, "WEBHOOK_SECRET", "some-secret-value")
 
-    with caplog.at_level(logging.DEBUG, logger="app"):
-        asyncio.get_event_loop().run_until_complete(_run_lifespan_startup())
+    with caplog.at_level(logging.DEBUG, logger="bridge"):
+        asyncio.run(_run_lifespan_startup())
 
     assert any(
-        "Webhook signature verification is enabled" in rec.message
+        "Webhook signature verification: enabled" in rec.message
         and rec.levelno == logging.INFO
         for rec in caplog.records
     ), "Expected an INFO message about webhook verification being enabled"
@@ -67,7 +58,7 @@ def test_startup_refuses_plaintext_storage_by_default(tmp_data_dir, monkeypatch)
     monkeypatch.setattr(app_module, "ALLOW_PLAINTEXT_STORAGE", False)
 
     with pytest.raises(RuntimeError, match="DATA_ENCRYPTION_KEY"):
-        asyncio.get_event_loop().run_until_complete(_run_lifespan_startup())
+        asyncio.run(_run_lifespan_startup())
 
 
 def test_startup_allows_explicit_plaintext_opt_out(tmp_data_dir, monkeypatch, caplog):  # noqa: ARG001
@@ -77,6 +68,6 @@ def test_startup_allows_explicit_plaintext_opt_out(tmp_data_dir, monkeypatch, ca
     monkeypatch.setattr(app_module, "ALLOW_PLAINTEXT_STORAGE", True)
 
     with caplog.at_level(logging.WARNING, logger="bridge"):
-        asyncio.get_event_loop().run_until_complete(_run_lifespan_startup())
+        asyncio.run(_run_lifespan_startup())
 
     assert any("stored unencrypted" in rec.message for rec in caplog.records)
