@@ -13,6 +13,7 @@ from cryptography.fernet import Fernet
 
 import app as app_module
 import memory as memory_module
+import storage as storage_module
 
 
 @pytest.fixture()
@@ -149,7 +150,7 @@ def test_lifespan_imports_json_and_closes_the_database(data_dir, monkeypatch):
         loop.run_until_complete(run())
     finally:
         loop.close()
-    assert memory_module._conn is None
+    assert storage_module._conn is None
 
 
 def _run_init_db(data_dir):

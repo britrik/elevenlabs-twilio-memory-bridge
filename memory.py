@@ -3,24 +3,29 @@
 Stores caller sessions, long-term memory (facts) and daily notes in one
 SQLite database (``DATA_DIR/bridge.db``) in WAL mode, using only the standard
 library ``sqlite3`` module so the bridge runs without an external database.
+The storage layer (connection, schema, transactions, FTS5 search) lives in
+``storage.py``; this module owns caller-facing semantics and encryption.
 
 Data at rest is encrypted with Fernet when ``DATA_ENCRYPTION_KEY`` is set.
+Because FTS5 then indexes ciphertext, keyword search over encrypted
+databases falls back to scan-and-decrypt matching; plaintext databases use
+the FTS5 index directly. See ``storage.py`` for the details.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 import sqlite3
-import threading
+import os
 import time
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, TypedDict
+from typing import TypedDict
 
 from cryptography.fernet import Fernet
 from dotenv import load_dotenv
+
+import storage
 
 load_dotenv()
 
@@ -31,31 +36,11 @@ _DATA_ENCRYPTION_KEY: str | None = os.getenv("DATA_ENCRYPTION_KEY")
 _fernet: Fernet | None = Fernet(_DATA_ENCRYPTION_KEY.encode()) if _DATA_ENCRYPTION_KEY else None
 
 DB_FILENAME = "bridge.db"
-_BUSY_TIMEOUT_MS = 5000
-_SCHEMA_VERSION = 1
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS sessions (
-    phone_hash TEXT PRIMARY KEY,
-    record     TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS memories (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    phone_hash TEXT NOT NULL,
-    fact       TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS memories_phone_hash ON memories (phone_hash, id);
-CREATE TABLE IF NOT EXISTS notes (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp  REAL NOT NULL,
-    note       TEXT NOT NULL,
-    phone_hash TEXT
-);
-CREATE INDEX IF NOT EXISTS notes_phone_hash ON notes (phone_hash, id);
-CREATE TABLE IF NOT EXISTS meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-"""
+
+# Re-exported storage internals, kept importable here for backwards compatibility.
+StorageError = storage.StorageError
+_BUSY_TIMEOUT_MS = storage.BUSY_TIMEOUT_MS
+_SCHEMA_VERSION = storage.SCHEMA_VERSION
 
 
 # ── Type definitions ────────────────────────────────────────────────────────
@@ -89,10 +74,6 @@ class Note(TypedDict):
     phone_hash: str | None
 
 
-class StorageError(RuntimeError):
-    """The database could not be read or written, so the change was not saved."""
-
-
 # ── Database connection ─────────────────────────────────────────────────────
 
 
@@ -101,96 +82,22 @@ def db_path() -> Path:
     return DATA_DIR / DB_FILENAME
 
 
-_conn_lock = threading.RLock()
-_conn: sqlite3.Connection | None = None
-_conn_path: Path | None = None
-
-
-def _open_connection(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Create the file owner-only; SQLite gives the -wal and -shm files the same mode.
-    os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
-    os.chmod(path, 0o600)
-    conn = sqlite3.connect(
-        path,
-        timeout=_BUSY_TIMEOUT_MS / 1000,
-        isolation_level=None,
-        check_same_thread=False,
-    )
-    try:
-        conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
-        mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
-        if str(mode).lower() != "wal":
-            raise StorageError(f"{path} could not be switched to WAL mode (got {mode!r})")
-        conn.execute("PRAGMA synchronous = FULL")
-        # Overwrite freed space so replaced plaintext doesn't linger in the file.
-        conn.execute("PRAGMA secure_delete = ON")
-        conn.executescript(_SCHEMA)
-        conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
-    except BaseException:
-        conn.close()
-        raise
-    return conn
-
-
-def _connection() -> sqlite3.Connection:
-    """Return the shared connection for the current ``DATA_DIR``, opening it if needed."""
-    global _conn, _conn_path  # noqa: PLW0603
-    path = db_path()
-    if _conn is not None and _conn_path == path:
-        return _conn
-    close_db()
-    _conn = _open_connection(path)
-    _conn_path = path
-    return _conn
+def _connection():
+    """Return the shared connection for the current ``DATA_DIR``."""
+    return storage.connection(db_path())
 
 
 def close_db() -> None:
     """Close the shared connection, if one is open."""
-    global _conn, _conn_path  # noqa: PLW0603
-    with _conn_lock:
-        if _conn is not None:
-            _conn.close()
-        _conn = None
-        _conn_path = None
+    storage.close_db()
 
 
-@contextmanager
-def _transaction() -> Iterator[sqlite3.Connection]:
-    """Run a write transaction on the shared connection.
-
-    ``BEGIN IMMEDIATE`` takes the write lock up front, so a read-modify-write
-    never races another process; the thread lock serializes this process's
-    callers on the one connection. Any SQLite failure is raised as
-    ``StorageError`` and the transaction is rolled back.
-    """
-    with _conn_lock:
-        try:
-            conn = _connection()
-            conn.execute("BEGIN IMMEDIATE")
-        except (sqlite3.Error, OSError) as exc:
-            raise StorageError(f"Failed to open {db_path()}: {exc}") from exc
-        try:
-            yield conn
-            conn.execute("COMMIT")
-        except BaseException as exc:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            if isinstance(exc, sqlite3.Error):
-                raise StorageError(f"Failed to write {db_path()}: {exc}") from exc
-            if isinstance(exc, (AttributeError, KeyError, TypeError, ValueError)):
-                raise StorageError(f"{db_path()} has a malformed record: {exc!r}") from exc
-            raise
+def _transaction():
+    return storage.transaction(db_path())
 
 
 def _query(sql: str, params: tuple = ()) -> list[tuple]:
-    with _conn_lock:
-        try:
-            return _connection().execute(sql, params).fetchall()
-        except (sqlite3.Error, OSError) as exc:
-            raise StorageError(f"Failed to read {db_path()}: {exc}") from exc
+    return storage.query(db_path(), sql, params)
 
 
 # ── Encryption helpers ──────────────────────────────────────────────────────
@@ -262,7 +169,7 @@ def init_db() -> int:
     bridge doesn't start on damaged data. Returns the number of records
     imported from JSON.
     """
-    with _conn_lock:
+    with storage.lock():
         try:
             result = _connection().execute("PRAGMA integrity_check").fetchall()
         except sqlite3.DatabaseError as exc:
@@ -339,7 +246,7 @@ def _import_legacy_json() -> int:
     return imported
 
 
-def _insert_legacy_rows(conn: sqlite3.Connection, paths: dict[str, Path]) -> int:
+def _insert_legacy_rows(conn, paths: dict[str, Path]) -> int:
     sessions = _load_legacy(paths["sessions.json"], dict) or {}
     memories = _load_legacy(paths["memories.json"], dict) or {}
     notes = _load_legacy(paths["notes.json"], list) or []
@@ -361,6 +268,11 @@ def _insert_legacy_rows(conn: sqlite3.Connection, paths: dict[str, Path]) -> int
             "imported. Fix it or move it out of DATA_DIR, then restart."
         ) from exc
 
+    phone_hashes = {
+        ph for ph, _ in session_rows + [(ph, "") for ph, _ in memory_rows]
+    } | {ph for _, _, ph in note_rows if ph is not None}
+    for phone_hash in phone_hashes:
+        storage.ensure_caller(conn, phone_hash)
     conn.executemany(
         "INSERT OR REPLACE INTO sessions (phone_hash, record) VALUES (?, ?)", session_rows
     )
@@ -412,6 +324,15 @@ def encrypt_plaintext_entries() -> int:
             "SELECT 1 FROM meta WHERE key = 'plaintext_checkpoint_pending'"
         ).fetchone()
     if pending:
+        if migrated and storage.fts_enabled(db_path()):
+            # The UPDATE triggers logically delete the old plaintext index entries,
+            # but FTS5 only unlinks them — the tokens stay inside FTS segment data.
+            # Rebuilding rewrites the indexes from the now-encrypted base tables;
+            # secure_delete then zeroes the freed pages when they are reused.
+            with storage.lock():
+                conn = _connection()
+                conn.execute("INSERT INTO memories_fts (memories_fts) VALUES ('rebuild')")
+                conn.execute("INSERT INTO notes_fts (notes_fts) VALUES ('rebuild')")
         # Old plaintext page versions stay in the WAL until it is checkpointed and
         # truncated. The flag survives a failed attempt so the next startup retries.
         _checkpoint()
@@ -422,7 +343,7 @@ def encrypt_plaintext_entries() -> int:
 
 def _checkpoint() -> None:
     """Copy the WAL into the database and truncate it, dropping old page versions."""
-    with _conn_lock:
+    with storage.lock():
         try:
             busy, _, _ = _connection().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         except sqlite3.Error as exc:
@@ -451,6 +372,7 @@ def load_session(phone_hash: str) -> Session:
             session, unreadable = _touch_session(row[0] if row else None, phone_hash)
             if not unreadable:
                 # Leave an undecryptable record alone so restoring the right key recovers it.
+                storage.ensure_caller(conn, phone_hash)
                 conn.execute(
                     "INSERT OR REPLACE INTO sessions (phone_hash, record) VALUES (?, ?)",
                     (phone_hash, _seal_session(session)),
@@ -532,6 +454,7 @@ def add_memory(phone_hash: str, fact: str) -> list[str]:
     Returns the caller's facts as stored (encrypted when a key is configured).
     """
     with _transaction() as conn:
+        storage.ensure_caller(conn, phone_hash)
         conn.execute(
             "INSERT INTO memories (phone_hash, fact) VALUES (?, ?)", (phone_hash, _encrypt(fact))
         )
@@ -570,12 +493,80 @@ def add_note(note: str, phone_hash: str | None = None) -> Note:
     """
     entry = Note(timestamp=time.time(), note=note, phone_hash=phone_hash)
     with _transaction() as conn:
+        if phone_hash is not None:
+            storage.ensure_caller(conn, phone_hash)
         conn.execute(
             "INSERT INTO notes (timestamp, note, phone_hash) VALUES (?, ?, ?)",
             (entry["timestamp"], _encrypt(note), phone_hash),
         )
     logger.info("Added note (global=%s)", phone_hash is None)
     return entry
+
+
+# ── Full-text search ────────────────────────────────────────────────────────
+
+
+def _substring_match(text: str, tokens: list[str]) -> bool:
+    lowered = text.lower()
+    return any(token.lower() in lowered for token in tokens)
+
+
+def search_memories(phone_hash: str | None, query_text: str, limit: int = 20) -> list[str]:
+    """Keyword-search stored facts, newest-ranked first.
+
+    Uses the FTS5 index when the database is plaintext. When encryption is
+    active the index holds ciphertext, so this scans and decrypts instead —
+    the database is small (one row per fact) so the scan stays cheap.
+    Arbitrary user input is safe: FTS5 MATCH syntax is sanitized away in
+    ``storage.sanitize_fts_query`` and the fallback treats input as literals.
+    """
+    tokens = storage.fts_tokens(query_text)
+    if not tokens:
+        return []
+    try:
+        if _fernet is None and storage.fts_enabled(db_path()):
+            match = storage.sanitize_fts_query(query_text)
+            rows = storage.fts_search_memories(db_path(), match, phone_hash, limit)
+            return [fact for _, _, fact in rows]
+        if phone_hash is None:
+            rows = _query("SELECT fact FROM memories ORDER BY id")
+        else:
+            rows = _query("SELECT fact FROM memories WHERE phone_hash = ? ORDER BY id", (phone_hash,))
+        hits = [
+            fact
+            for fact in (_decrypt(stored) for (stored,) in rows)
+            if _substring_match(fact, tokens)
+        ]
+        return hits[-limit:][::-1] if hits else []
+    except StorageError as exc:
+        logger.warning("%s", exc)
+        return []
+
+
+def search_notes(query_text: str, phone_hash: str | None = None, limit: int = 20) -> list[Note]:
+    """Keyword-search notes, including global notes in caller-scoped searches.
+
+    Same FTS5 / scan-and-decrypt split as ``search_memories``.
+    """
+    tokens = storage.fts_tokens(query_text)
+    if not tokens:
+        return []
+    try:
+        if _fernet is None and storage.fts_enabled(db_path()):
+            match = storage.sanitize_fts_query(query_text)
+            rows = storage.fts_search_notes(db_path(), match, phone_hash, limit)
+            return [Note(timestamp=ts, note=note, phone_hash=ph) for _, ts, note, ph in rows]
+        rows = _query("SELECT timestamp, note, phone_hash FROM notes ORDER BY id")
+        hits = [
+            Note(timestamp=ts, note=_decrypt(note), phone_hash=ph)
+            for ts, note, ph in rows
+            if (phone_hash is None or ph is None or ph == phone_hash)
+            and _substring_match(_decrypt(note), tokens)
+        ]
+        return hits[-limit:][::-1] if hits else []
+    except StorageError as exc:
+        logger.warning("%s", exc)
+        return []
 
 
 def backup(dest: str | Path) -> Path:
@@ -590,7 +581,7 @@ def backup(dest: str | Path) -> Path:
     os.close(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     try:
         os.chmod(dest, 0o600)
-        with _conn_lock:
+        with storage.lock():
             _connection().execute("VACUUM INTO ?", (str(dest),))
     except (sqlite3.Error, OSError) as exc:
         dest.unlink(missing_ok=True)

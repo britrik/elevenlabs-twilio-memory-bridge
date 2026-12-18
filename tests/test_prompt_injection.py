@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import app as app_module
+import storage as storage_module
 
 
 def test_sanitise_flattens_and_strips_structure():
@@ -229,6 +230,7 @@ def test_malformed_session_records_are_kept(tmp_path, monkeypatch):
     monkeypatch.setattr(memory_module, "_fernet", None)
     for record in ("[1, 2]", "not json", '{"call_count": "x"}'):
         with memory_module._transaction() as conn:
+            conn.execute("INSERT OR IGNORE INTO callers (phone_hash) VALUES ('hash1')")
             conn.execute("INSERT OR REPLACE INTO sessions VALUES ('hash1', ?)", (record,))
         assert memory_module.load_session("hash1")["call_count"] == 1
         assert memory_module._query("SELECT record FROM sessions") == [(record,)]
@@ -246,7 +248,7 @@ def test_open_failure_raises_storage_error(tmp_path, monkeypatch):
     def no_open(path):
         raise PermissionError("denied")
 
-    monkeypatch.setattr(memory_module, "_open_connection", no_open)
+    monkeypatch.setattr(storage_module, "_open_connection", no_open)
     with pytest.raises(memory_module.StorageError):
         memory_module.add_memory("hash1", "fact")
     assert memory_module.get_memories("hash1") == []
