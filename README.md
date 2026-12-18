@@ -51,7 +51,7 @@ Don't store facts or notes that callers wouldn't expect to be shared with those 
 
 ## Prerequisites
 
-- **Python 3.10+**
+- **Python 3.11+**
 - **Twilio account** with a purchased phone number
 - **ElevenLabs account** with a Conversational AI agent configured
 - **OpenClaw instance** (or any OpenAI-compatible LLM gateway) reachable via HTTPS

@@ -22,7 +22,7 @@
     "integrations"
   ],
   "runtime": "python",
-  "python_version": ">=3.10",
+  "python_version": ">=3.11",
   "entry_point": "app.py",
   "install_command": "pip install -r requirements.txt",
   "run_command": "uvicorn app:app --host 0.0.0.0 --port 8000",
