@@ -270,7 +270,7 @@ def _insert_legacy_rows(conn, paths: dict[str, Path]) -> int:
 
     phone_hashes = {
         ph for ph, _ in session_rows + [(ph, "") for ph, _ in memory_rows]
-    } | {ph for _, _, ph in note_rows if ph}
+    } | {ph for _, _, ph in note_rows if ph is not None}
     for phone_hash in phone_hashes:
         storage.ensure_caller(conn, phone_hash)
     conn.executemany(
@@ -324,6 +324,15 @@ def encrypt_plaintext_entries() -> int:
             "SELECT 1 FROM meta WHERE key = 'plaintext_checkpoint_pending'"
         ).fetchone()
     if pending:
+        if migrated and storage.fts_enabled(db_path()):
+            # The UPDATE triggers logically delete the old plaintext index entries,
+            # but FTS5 only unlinks them — the tokens stay inside FTS segment data.
+            # Rebuilding rewrites the indexes from the now-encrypted base tables;
+            # secure_delete then zeroes the freed pages when they are reused.
+            with storage.lock():
+                conn = _connection()
+                conn.execute("INSERT INTO memories_fts (memories_fts) VALUES ('rebuild')")
+                conn.execute("INSERT INTO notes_fts (notes_fts) VALUES ('rebuild')")
         # Old plaintext page versions stay in the WAL until it is checkpointed and
         # truncated. The flag survives a failed attempt so the next startup retries.
         _checkpoint()
@@ -363,7 +372,7 @@ def load_session(phone_hash: str) -> Session:
             session, unreadable = _touch_session(row[0] if row else None, phone_hash)
             if not unreadable:
                 # Leave an undecryptable record alone so restoring the right key recovers it.
-                storage.ensure_caller(conn, phone_hash, time.time())
+                storage.ensure_caller(conn, phone_hash)
                 conn.execute(
                     "INSERT OR REPLACE INTO sessions (phone_hash, record) VALUES (?, ?)",
                     (phone_hash, _seal_session(session)),
@@ -445,7 +454,7 @@ def add_memory(phone_hash: str, fact: str) -> list[str]:
     Returns the caller's facts as stored (encrypted when a key is configured).
     """
     with _transaction() as conn:
-        storage.ensure_caller(conn, phone_hash, time.time())
+        storage.ensure_caller(conn, phone_hash)
         conn.execute(
             "INSERT INTO memories (phone_hash, fact) VALUES (?, ?)", (phone_hash, _encrypt(fact))
         )
@@ -485,7 +494,7 @@ def add_note(note: str, phone_hash: str | None = None) -> Note:
     entry = Note(timestamp=time.time(), note=note, phone_hash=phone_hash)
     with _transaction() as conn:
         if phone_hash is not None:
-            storage.ensure_caller(conn, phone_hash, entry["timestamp"])
+            storage.ensure_caller(conn, phone_hash)
         conn.execute(
             "INSERT INTO notes (timestamp, note, phone_hash) VALUES (?, ?, ?)",
             (entry["timestamp"], _encrypt(note), phone_hash),

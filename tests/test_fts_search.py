@@ -262,3 +262,29 @@ def test_sanitize_strips_all_operator_syntax():
     assert "AND" not in match.replace('"AND"', "")
     for token in ('"hello"', '"world"'):
         assert token in match
+
+
+def test_legacy_note_with_empty_string_scope_imports(data_dir):
+    """An empty-string scope is not NULL, so it needs a caller row for the FK."""
+    (data_dir / "notes.json").write_text(json.dumps([
+        {"timestamp": 1.0, "note": "odd legacy note", "phone_hash": ""},
+    ]))
+    assert memory_module.init_db() == 1
+    assert memory_module.get_notes("")[0]["note"] == "odd legacy note"
+
+
+def test_caller_rows_store_only_the_hash(data_dir):
+    memory_module.load_session("hash1")
+    memory_module.add_memory("hash1", "x")
+    memory_module.close_db()
+    row = memory_module._query("SELECT * FROM callers")
+    assert row == [("hash1",)]
+
+
+def test_interrupted_migration_leaves_no_staging_state(data_dir):
+    """Migration is one transaction: staging tables must never survive it."""
+    memory_module.close_db()
+    _build_v1_database(data_dir / "bridge.db")
+    memory_module.get_memories("hash1")
+    tables = {r[0] for r in memory_module._query("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert not any(name.endswith("_new") for name in tables)

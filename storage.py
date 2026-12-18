@@ -49,9 +49,7 @@ BUSY_TIMEOUT_MS = 5000
 
 _SCHEMA_V2 = """
 CREATE TABLE IF NOT EXISTS callers (
-    phone_hash TEXT PRIMARY KEY,
-    first_seen REAL,
-    last_seen  REAL
+    phone_hash TEXT PRIMARY KEY
 );
 CREATE TABLE IF NOT EXISTS sessions (
     phone_hash TEXT PRIMARY KEY REFERENCES callers (phone_hash),
@@ -144,19 +142,18 @@ def _migrate_to_v2(conn: sqlite3.Connection) -> None:
     if not _table_exists(conn, "sessions") or _table_exists(conn, "callers"):
         return  # Fresh database: the v2 CREATE statements cover it.
     logger.info("Migrating database to schema v2 (callers table, foreign keys, FTS5)")
+    # One explicit transaction: in autocommit mode each DDL statement would
+    # otherwise commit on its own, and a crash mid-rebuild could strand rows in
+    # the staging tables. SQLite DDL is transactional, so an interrupted
+    # migration rolls back wholesale and simply re-runs on the next startup.
     conn.executescript(
         """
+        BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS callers (
-            phone_hash TEXT PRIMARY KEY,
-            first_seen REAL,
-            last_seen  REAL
+            phone_hash TEXT PRIMARY KEY
         );
         INSERT OR IGNORE INTO callers (phone_hash)
             SELECT DISTINCT phone_hash FROM sessions;
-        """
-    )
-    conn.executescript(
-        """
         INSERT OR IGNORE INTO callers (phone_hash)
             SELECT DISTINCT phone_hash FROM memories;
         INSERT OR IGNORE INTO callers (phone_hash)
@@ -192,6 +189,7 @@ def _migrate_to_v2(conn: sqlite3.Connection) -> None:
         DROP TABLE notes;
         ALTER TABLE notes_new RENAME TO notes;
         CREATE INDEX IF NOT EXISTS notes_phone_hash ON notes (phone_hash, id);
+        COMMIT;
         """
     )
 
@@ -224,6 +222,14 @@ def _open_connection(path: Path) -> sqlite3.Connection:
                 conn.execute("INSERT INTO memories_fts (memories_fts) VALUES ('rebuild')")
                 conn.execute("INSERT INTO notes_fts (notes_fts) VALUES ('rebuild')")
         else:
+            # A database created on a host with FTS5 carries triggers that write to
+            # the FTS virtual tables. Without the module every memory/note write
+            # would fail, so drop the triggers (DROP TRIGGER needs no FTS support).
+            for trigger in (
+                "memories_ai", "memories_ad", "memories_au",
+                "notes_ai", "notes_ad", "notes_au",
+            ):
+                conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
             logger.warning("SQLite FTS5 is not available; falling back to scan search")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -300,15 +306,15 @@ def lock() -> threading.RLock:
 # ── Callers ─────────────────────────────────────────────────────────────────
 
 
-def ensure_caller(conn: sqlite3.Connection, phone_hash: str, now: float | None = None) -> None:
-    """Upsert the caller row so memories/notes/session foreign keys always hold."""
+def ensure_caller(conn: sqlite3.Connection, phone_hash: str) -> None:
+    """Upsert the caller row so memories/notes/session foreign keys always hold.
+
+    Only the hash is stored: activity timestamps would leak caller behavior to
+    anyone holding a copy of the database, encrypted or not.
+    """
     if phone_hash is None:
         return
-    conn.execute(
-        "INSERT INTO callers (phone_hash, first_seen, last_seen) VALUES (?, ?, ?) "
-        "ON CONFLICT (phone_hash) DO UPDATE SET last_seen = excluded.last_seen",
-        (phone_hash, now, now),
-    )
+    conn.execute("INSERT OR IGNORE INTO callers (phone_hash) VALUES (?)", (phone_hash,))
 
 
 # ── Full-text search ────────────────────────────────────────────────────────
@@ -347,7 +353,11 @@ def fts_enabled(path: Path) -> bool:
         conn = connection(path)
     except StorageError:
         return False
-    return _table_exists(conn, "memories_fts") and _table_exists(conn, "notes_fts")
+    return (
+        _fts5_available(conn)
+        and _table_exists(conn, "memories_fts")
+        and _table_exists(conn, "notes_fts")
+    )
 
 
 def fts_search_memories(
