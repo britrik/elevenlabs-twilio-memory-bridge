@@ -30,6 +30,12 @@ def disable_rate_limiter(monkeypatch):
     monkeypatch.setattr(app_module.limiter, "enabled", False)
 
 
+@pytest.fixture(autouse=True)
+def disable_pii_gate(monkeypatch):
+    """Keep arbitrary Hypothesis request bodies from testing the PII policy."""
+    monkeypatch.setenv("PII_GATE_MODE", "off")
+
+
 def _signed_webhook_request(payload: dict, secret: str) -> tuple[bytes, dict[str, str]]:
     body = json.dumps(payload).encode("utf-8")
     signature = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()

@@ -53,9 +53,9 @@ def test_global_notes_carry_no_caller_reference(data_dir):
     assert memory_module._query("SELECT phone_hash FROM callers") == []
 
 
-def test_schema_version_is_two(data_dir):
+def test_schema_version_is_three(data_dir):
     memory_module.add_memory("hash1", "x")
-    assert memory_module._connection().execute("PRAGMA user_version").fetchone()[0] == 2
+    assert memory_module._connection().execute("PRAGMA user_version").fetchone()[0] == 3
 
 
 # ── FTS5 search (plaintext) ─────────────────────────────────────────────────
@@ -214,7 +214,9 @@ def test_v1_database_migrates_and_stays_searchable(data_dir):
     assert memory_module.search_memories("hash1", "jazz") == ["likes jazz"]
     assert [n["note"] for n in memory_module.search_notes("note", phone_hash="hash1")]
     conn = memory_module._connection()
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("SELECT pii_verdict FROM memories").fetchall() == [(None,), (None,)]
+    assert conn.execute("SELECT pii_verdict FROM notes").fetchall() == [(None,), (None,)]
     assert ("hash1",) in conn.execute("SELECT phone_hash FROM callers").fetchall()
     # Session record survived the rebuild.
     session = memory_module.load_session("hash1")

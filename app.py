@@ -32,6 +32,7 @@ from typing import AsyncIterator
 import uvicorn
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -53,6 +54,7 @@ from memory import (
     get_notes,
     load_session,
 )
+from redact import GateResult, PiiRejectedError, PiiScanError, gate_text
 
 # ── Environment ─────────────────────────────────────────────────────────────
 
@@ -560,12 +562,25 @@ async def post_call(
     return {"status": "ok"}
 
 
+async def _check_write_pii(text: str) -> GateResult:
+    try:
+        return await run_in_threadpool(gate_text, text)
+    except PiiRejectedError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"entity_types": exc.entity_types},
+        ) from None
+    except PiiScanError:
+        raise HTTPException(status_code=503, detail="PII gate is unavailable") from None
+
+
 @app.post("/api/memory/{phone_hash}", dependencies=[Depends(verify_admin_api_key)])
 @limiter.limit("30/minute")
 async def api_add_memory(request: Request, phone_hash: str, body: AddMemoryRequest) -> dict:
     """Add a long-term memory fact for a caller identified by phone hash."""
+    checked = await _check_write_pii(body.fact)
     try:
-        facts = add_memory(phone_hash, body.fact)
+        facts = add_memory(phone_hash, checked.text, pii_verdict=checked.verdict)
     except StorageError as exc:
         logger.error("%s", exc)
         raise HTTPException(status_code=503, detail="Memory storage is unavailable") from exc
@@ -580,8 +595,9 @@ async def api_add_note(request: Request, body: AddNoteRequest) -> dict:
     If ``phone_hash`` is provided the note is scoped to that caller;
     otherwise it is visible to all callers.
     """
+    checked = await _check_write_pii(body.note)
     try:
-        entry = add_note(body.note, body.phone_hash)
+        entry = add_note(checked.text, body.phone_hash, pii_verdict=checked.verdict)
     except StorageError as exc:
         logger.error("%s", exc)
         raise HTTPException(status_code=503, detail="Note storage is unavailable") from exc
