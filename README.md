@@ -51,7 +51,7 @@ Don't store facts or notes that callers wouldn't expect to be shared with those 
 
 ## Prerequisites
 
-- **Python 3.10+**
+- **Python 3.11+**
 - **Twilio account** with a purchased phone number
 - **ElevenLabs account** with a Conversational AI agent configured
 - **OpenClaw instance** (or any OpenAI-compatible LLM gateway) reachable via HTTPS
@@ -239,6 +239,9 @@ elevenlabs-twilio-memory-bridge/
 - **HTTPS only** — both OpenClaw and the bridge should be behind TLS in production
 - **No secrets in source** — all configurable values come from environment variables
 - **Admin endpoint authentication** — set `ADMIN_API_KEY` to protect the `/api/memory/{phone_hash}` and `/api/notes` endpoints with Bearer token authentication. Admin endpoints are disabled if this key is not configured.
+- **PII gate** — Presidio scans admin memory and note writes locally, without downloading an NLP model. By default the API rejects detected payment cards, SSNs, IBANs, and labeled account/ID numbers (422); it replaces detected email addresses, phone numbers, and IP addresses with `[REDACTED]` before storage. An unavailable scanner blocks writes (503). Plain names are left alone; this is not a general-purpose detector for addresses or health disclosures.
+
+  For the initial rollout, set `PII_GATE_MODE=log` for one week and review category-only logs before switching to `enforce`. Log mode still stores the original text; `off` bypasses scanning altogether. Switching modes does not clean up existing rows, including any written during the observation week. New successful scans cache a category-only verdict on the row; prompt assembly never rescans it.
 - **CORS configuration** — CORS is disabled by default. Set `ALLOWED_ORIGINS` to a comma-separated list of origins if your deployment requires cross-origin browser access.
 
 ## Deployment Options

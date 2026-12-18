@@ -448,7 +448,7 @@ def get_memories(phone_hash: str) -> list[str]:
     return [_decrypt(fact) for (fact,) in rows]
 
 
-def add_memory(phone_hash: str, fact: str) -> list[str]:
+def add_memory(phone_hash: str, fact: str, *, pii_verdict: str | None = None) -> list[str]:
     """Append *fact* to long-term memory for *phone_hash*.
 
     Returns the caller's facts as stored (encrypted when a key is configured).
@@ -456,7 +456,8 @@ def add_memory(phone_hash: str, fact: str) -> list[str]:
     with _transaction() as conn:
         storage.ensure_caller(conn, phone_hash)
         conn.execute(
-            "INSERT INTO memories (phone_hash, fact) VALUES (?, ?)", (phone_hash, _encrypt(fact))
+            "INSERT INTO memories (phone_hash, fact, pii_verdict) VALUES (?, ?, ?)",
+            (phone_hash, _encrypt(fact), pii_verdict),
         )
         facts = [
             stored
@@ -485,7 +486,7 @@ def get_notes(phone_hash: str | None = None) -> list[Note]:
     return [Note(timestamp=ts, note=_decrypt(note), phone_hash=ph) for ts, note, ph in rows]
 
 
-def add_note(note: str, phone_hash: str | None = None) -> Note:
+def add_note(note: str, phone_hash: str | None = None, *, pii_verdict: str | None = None) -> Note:
     """Create a new note and persist it.
 
     If *phone_hash* is provided the note is scoped to that caller; otherwise
@@ -496,8 +497,8 @@ def add_note(note: str, phone_hash: str | None = None) -> Note:
         if phone_hash is not None:
             storage.ensure_caller(conn, phone_hash)
         conn.execute(
-            "INSERT INTO notes (timestamp, note, phone_hash) VALUES (?, ?, ?)",
-            (entry["timestamp"], _encrypt(note), phone_hash),
+            "INSERT INTO notes (timestamp, note, phone_hash, pii_verdict) VALUES (?, ?, ?, ?)",
+            (entry["timestamp"], _encrypt(note), phone_hash, pii_verdict),
         )
     logger.info("Added note (global=%s)", phone_hash is None)
     return entry

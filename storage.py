@@ -44,7 +44,7 @@ from typing import Iterator
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 BUSY_TIMEOUT_MS = 5000
 
 _SCHEMA_V2 = """
@@ -194,6 +194,19 @@ def _migrate_to_v2(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_to_v3(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for table in ("memories", "notes"):
+            columns = {column[1] for column in conn.execute(f"PRAGMA table_info({table})")}
+            if "pii_verdict" not in columns:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN pii_verdict TEXT")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
 def _open_connection(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     # Create the file owner-only; SQLite gives the -wal and -shm files the same mode.
@@ -215,6 +228,7 @@ def _open_connection(path: Path) -> sqlite3.Connection:
         conn.execute("PRAGMA secure_delete = ON")
         _migrate_to_v2(conn)
         conn.executescript(_SCHEMA_V2)
+        _migrate_to_v3(conn)
         if _fts5_available(conn):
             conn.executescript(_FTS_SCHEMA)
             if _table_exists(conn, "memories"):
