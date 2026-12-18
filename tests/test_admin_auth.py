@@ -9,15 +9,34 @@ to verify the authentication dependency behaves correctly across all inputs.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import tempfile
 from pathlib import Path
 
 import hypothesis.strategies as st
+import pytest
 from hypothesis import given, settings, HealthCheck
 from fastapi.testclient import TestClient
 
 import app as app_module
 import memory as memory_module
+
+
+@pytest.fixture(autouse=True)
+def disable_rate_limiter(monkeypatch):
+    """Keep auth tests independent of slowapi's process-wide request counters."""
+    monkeypatch.setattr(app_module.limiter, "enabled", False)
+
+
+def _signed_webhook_request(payload: dict, secret: str) -> tuple[bytes, dict[str, str]]:
+    body = json.dumps(payload).encode("utf-8")
+    signature = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    return body, {
+        "Content-Type": "application/json",
+        "X-Webhook-Secret": signature,
+    }
 
 
 # ── Strategies ──────────────────────────────────────────────────────────────
@@ -285,22 +304,26 @@ class TestPublicEndpointsNoAuth:
         assert resp.status_code == 200
         assert resp.json()["status"] == "ok"
 
-    def test_webhook_personalize_no_auth_required(self, configured_app):
+    def test_webhook_personalize_no_auth_required(self, configured_app, monkeypatch):
         """POST /webhook/personalize should not require admin auth."""
-        resp = configured_app.post(
-            "/webhook/personalize",
-            json={"caller_id": "+15551234567", "agent_id": "test"},
+        monkeypatch.setattr(app_module, "WEBHOOK_SECRET", "webhook-secret")
+        monkeypatch.setattr(app_module, "PHONE_HASH_SALT", "phone-salt")
+        body, headers = _signed_webhook_request(
+            {"caller_id": "+15551234567", "agent_id": "test"},
+            "webhook-secret",
         )
-        # Should not be 401/403 from admin auth — may be 200 or other status
-        # depending on webhook secret config, but NOT an admin auth rejection.
+        resp = configured_app.post("/webhook/personalize", content=body, headers=headers)
         assert resp.status_code not in (401, 403)
 
-    def test_webhook_post_call_no_auth_required(self, configured_app):
+    def test_webhook_post_call_no_auth_required(self, configured_app, monkeypatch):
         """POST /webhook/post-call should not require admin auth."""
-        resp = configured_app.post(
-            "/webhook/post-call",
-            json={"call_sid": "CA123", "caller_id": "+15551234567"},
+        monkeypatch.setattr(app_module, "WEBHOOK_SECRET", "webhook-secret")
+        monkeypatch.setattr(app_module, "PHONE_HASH_SALT", "phone-salt")
+        body, headers = _signed_webhook_request(
+            {"call_sid": "CA123", "caller_id": "+15551234567"},
+            "webhook-secret",
         )
+        resp = configured_app.post("/webhook/post-call", content=body, headers=headers)
         assert resp.status_code not in (401, 403)
 
 
