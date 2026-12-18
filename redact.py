@@ -95,6 +95,11 @@ class _OfflineEmailRecognizer(EmailRecognizer):
         return None
 
 
+class _DriverLicenseRecognizer(UsLicenseRecognizer):
+    def invalidate_result(self, pattern_text: str) -> bool:
+        return len(pattern_text) < 5
+
+
 def _labeled(patterns: list[Pattern], label: str) -> list[Pattern]:
     prefix = rf"(?<=\b(?:{label})(?:[ \t]+(?:number|no\.?))?(?:[ \t]+is)?[ \t:#=]*)"
     return [Pattern(p.name, prefix + p.regex, p.score) for p in patterns]
@@ -120,7 +125,7 @@ def _analyzer() -> AnalyzerEngine:
             UsBankRecognizer.PATTERNS,
             r"(?:bank|checking|savings)[ \t]+(?:account|acct)|bank|account|acct|routing",
         )),
-        UsLicenseRecognizer(patterns=_labeled(
+        _DriverLicenseRecognizer(patterns=_labeled(
             UsLicenseRecognizer.PATTERNS, r"(?:driver['’]?s?|driving)[ \t]+licen[cs]e",
         )),
         NhsRecognizer(patterns=_labeled(

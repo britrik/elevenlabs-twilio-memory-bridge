@@ -57,6 +57,18 @@ def test_scan_empty_or_plain_text(text):
     assert redact.gate_text(text, mode="enforce") == redact.GateResult(text, "enforce:clean")
 
 
+@pytest.mark.parametrize("category", ["C1", "B1", "A2"])
+def test_driving_licence_categories_are_not_license_numbers(category):
+    text = f"driving licence is {category}"
+    assert redact.gate_text(text, mode="enforce") == redact.GateResult(text, "enforce:clean")
+
+
+def test_labeled_driver_license_number_is_rejected():
+    with pytest.raises(redact.PiiRejectedError) as err:
+        redact.gate_text("driver's license is D1234567", mode="enforce")
+    assert err.value.entity_types == ["US_DRIVER_LICENSE"]
+
+
 def test_cold_scan_needs_no_network_or_spacy_model(monkeypatch):
     def unavailable(*args, **kwargs):
         raise AssertionError("offline recognizers must not call this")
