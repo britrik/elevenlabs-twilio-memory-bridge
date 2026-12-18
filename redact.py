@@ -96,7 +96,7 @@ class _OfflineEmailRecognizer(EmailRecognizer):
 
 
 def _labeled(patterns: list[Pattern], label: str) -> list[Pattern]:
-    prefix = rf"(?<=\b(?:{label})(?:[ \t]+(?:number|no\.?))?[ \t:#=]*)"
+    prefix = rf"(?<=\b(?:{label})(?:[ \t]+(?:number|no\.?))?(?:[ \t]+is)?[ \t:#=]*)"
     return [Pattern(p.name, prefix + p.regex, p.score) for p in patterns]
 
 

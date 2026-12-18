@@ -29,6 +29,8 @@ REDACTED_CONTACT = "Email [REDACTED], call [REDACTED], IP [REDACTED]."
         ("IBAN ", "gb82 west 1234 5698 7654 32", "IBAN_CODE"),
         ("passport #", "A12345678", "US_PASSPORT"),
         ("bank account: ", "483633429156", "US_BANK_NUMBER"),
+        ("bank account is ", "1234567890", "US_BANK_NUMBER"),
+        ("bank account number is #", "1234567890", "US_BANK_NUMBER"),
         ("driver's license ", "A1234567", "US_DRIVER_LICENSE"),
         ("NHS number: ", "943 476 5919", "UK_NHS"),
         ("", EMAIL, "EMAIL_ADDRESS"),
