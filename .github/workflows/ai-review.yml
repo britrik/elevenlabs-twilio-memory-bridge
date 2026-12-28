@@ -31,10 +31,10 @@ jobs:
           BASE_REF="${{ github.base_ref }}"
           git fetch origin "$BASE_REF" --quiet || echo "WARN: could not fetch origin/$BASE_REF"
           if git rev-parse --verify -q "origin/$BASE_REF" >/dev/null; then
-            git diff "origin/$BASE_REF...HEAD" -- '*.ts' '*.tsx' '*.js' '*.css' '*.json' '*.yml' '*.yaml' ':!package-lock.json' ':!dist/**' ':!*.min.js' > pr.diff
+            git diff "origin/$BASE_REF...HEAD" -- '*.ts' '*.tsx' '*.js' '*.css' '*.json' '*.yml' '*.yaml' '*.py' '*.toml' ':!package-lock.json' ':!dist/**' ':!*.min.js' > pr.diff
           else
             echo "WARN: origin/$BASE_REF missing; falling back to HEAD~1"
-            git diff "HEAD~1...HEAD" -- '*.ts' '*.tsx' '*.js' '*.css' '*.json' '*.yml' '*.yaml' ':!package-lock.json' ':!dist/**' ':!*.min.js' > pr.diff
+            git diff "HEAD~1...HEAD" -- '*.ts' '*.tsx' '*.js' '*.css' '*.json' '*.yml' '*.yaml' '*.py' '*.toml' ':!package-lock.json' ':!dist/**' ':!*.min.js' > pr.diff
           fi
           echo "diff bytes: $(wc -c < pr.diff)"
       - name: Post AI review
@@ -53,9 +53,14 @@ jobs:
               print('No pr.diff produced; skipping AI review.'); sys.exit(0)
           if not diff: print('No reviewable diff; skipping AI review.'); sys.exit(0)
           key = os.environ.get('GLM_API_KEY', '').strip()
-          if not key: print('GLM_API_KEY not configured; skipping AI review.'); sys.exit(0)
-          prompt = f"Review this PR for privacy, security, correctness, and tests.\nPR: {os.environ['PR_TITLE']}\n```diff\n{diff[:36000]}\n```"
-          payload = json.dumps({'model':'glm-5-turbo','messages':[{'role':'user','content':prompt}],'max_tokens':4096,'temperature':0.2}).encode()
+          if not key: print('::warning title=AI review::GLM_API_KEY is not set, so no review was made.'); sys.exit(0)
+          MAX_DIFF = 120000
+          prompt = f"Review this PR for privacy, security, correctness, and tests.\nPR: {os.environ['PR_TITLE']}\n```diff\n{diff[:MAX_DIFF]}\n```"
+          # glm-5-turbo is answered by glm-5.3-flash, which always thinks before it writes. At the
+          # default effort it spent the whole token limit thinking and returned no review.
+          payload = json.dumps({'model':'glm-5.3-flash','messages':[{'role':'user','content':prompt}],
+                                'thinking':{'type':'enabled'},'reasoning_effort':'low',
+                                'max_tokens':16384,'temperature':0.2}).encode()
 
           data = None
           # NOTE: catch broad Exception — Python 3.12 raises builtin TimeoutError (OSError
@@ -66,23 +71,27 @@ jobs:
                   data=payload,
                   headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'})
               try:
-                  with urllib.request.urlopen(req, timeout=180) as response:
+                  with urllib.request.urlopen(req, timeout=300) as response:
                       data = json.loads(response.read())
                   break
               except Exception as exc:  # noqa: BLE001 — resilience is the point
                   print(f'Warning: GLM attempt {attempt + 1}/3 failed: {type(exc).__name__}: {exc}')
                   time.sleep(5 * (attempt + 1))
-          if data is None: print('GLM API unavailable after retries; skipping AI review.'); sys.exit(0)
+          if data is None: print('::warning title=AI review::No review was made: the GLM API was unavailable.'); sys.exit(0)
 
           try:
               choices = data.get('choices') or []
               review = ((choices[0].get('message') or {}).get('content') or '').strip()
-          except (AttributeError, IndexError, TypeError): review = ''
-          if not review: print('GLM returned no review content; skipping.'); sys.exit(0)
+              finish = choices[0].get('finish_reason')
+          except (AttributeError, IndexError, TypeError): review, finish = '', None
+          print(f"model={data.get('model')} finish={finish} usage={json.dumps(data.get('usage'))}")
+          if not review: print(f'::warning title=AI review::No review was made: the model returned no text (finish: {finish}).'); sys.exit(0)
+          if len(diff) > MAX_DIFF: review += f'\n\n_Note: only the first {MAX_DIFF:,} of {len(diff):,} characters of the diff were reviewed._'
+          if finish == 'length': review += '\n\n_Note: this review was cut off at the length limit._'
 
           try:
               subprocess.run(['gh','pr','comment',os.environ['PR_NUMBER'],'--body',review], check=True, timeout=60)
           except Exception as exc:
-              print(f'Warning: failed to post PR comment: {exc}')
+              print(f'::warning title=AI review::The review could not be posted: {type(exc).__name__}')
               sys.exit(0)  # comment failure must never fail CI
           PY
